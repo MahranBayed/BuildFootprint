@@ -151,7 +151,7 @@ struct Timeline: View {
     let report: Report
     var body: some View {
         Panel(name: "Local history", icon: "clock") {
-            Toggle("Keep scan history on this Mac", isOn: Binding(get: { model.historyEnabled }, set: model.setHistory))
+            Toggle("Keep scan history on this Mac", isOn: Binding(get: { model.historyEnabled }, set: { model.setHistory($0) }))
                 .toggleStyle(.switch).disabled(model.work != nil)
             Text("When enabled, the next scans save folder paths and sizes in Application Support. Switching this off leaves previous records on disk. Sample data stays in memory.")
                 .foregroundStyle(.secondary)

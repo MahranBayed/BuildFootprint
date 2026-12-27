@@ -17,7 +17,7 @@ Open the app to explore a fictional Mac before selecting anything to scan. In th
 
 ## Build and run
 
-Use macOS 14 or later, Xcode 16 or later and a Swift 6 toolchain. Clone the source and build both products locally.
+Use macOS 14 or later, Xcode 26 or later and a Swift 6 toolchain. Clone the source and build both products locally.
 
 ```sh
 git clone https://github.com/MahranBayed/BuildFootprint.git
