@@ -1,0 +1,21 @@
+name: macOS tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test synthetic storage, worktrees, simulators and exports
+        run: swift test
+      - name: Build both release products and verify the app bundle
+        run: ./scripts/package-app.sh
+      - name: Check the redacted example
+        run: dist/footprint --demo --redacted | grep '"redacted" : true'
