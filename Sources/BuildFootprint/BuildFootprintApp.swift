@@ -3,6 +3,7 @@ import SwiftUI
 import FootprintCore
 import UniformTypeIdentifiers
 
+@main
 struct BuildFootprintApp: App {
     var body: some Scene {
         Window("BuildFootprint", id: "main") {
@@ -264,5 +265,3 @@ struct Explorer: View {
         } message: { Text(model.errorMessage ?? "") }
     }
 }
-
-BuildFootprintApp.main()
