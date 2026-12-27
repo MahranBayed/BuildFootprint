@@ -18,4 +18,5 @@ jobs:
       - name: Build both release products and verify the app bundle
         run: ./scripts/package-app.sh
       - name: Check the redacted example
-        run: dist/footprint --demo --redacted | grep '"redacted" : true'
+        run: |
+          dist/footprint --demo --redacted | python3 -c 'import json, sys; r = json.load(sys.stdin); assert r["redacted"] and r["schemaVersion"] == 1 and "roots" not in r'
