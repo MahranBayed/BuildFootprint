@@ -31,71 +31,22 @@ struct Panel<Content: View>: View {
     }
 }
 
-struct SpaceMeter: View {
-    var volume: Volume
-    private var ratio: Double {
-        guard volume.capacity > 0 else { return 0 }
-        return min(1, max(0, 1 - Double(volume.free) / Double(volume.capacity)))
-    }
-    var body: some View {
-        HStack(spacing: 28) {
-            VStack(alignment: .leading, spacing: 7) {
-                Label(volume.path, systemImage: "internaldrive")
-                    .font(.system(.callout, design: .monospaced).weight(.medium))
-                    .foregroundStyle(.white.opacity(0.84))
-                    .lineLimit(1).truncationMode(.middle)
-                    .help(volume.path)
-                HStack(alignment: .firstTextBaseline, spacing: 9) {
-                    Text(bytes(volume.free))
-                        .font(.system(size: 38, weight: .bold, design: .rounded))
-                    Text("free").font(.title2.weight(.medium))
-                }
-                .lineLimit(1).minimumScaleFactor(0.72)
-                Text("\(bytes(volume.capacity - volume.free)) used across a \(bytes(volume.capacity)) volume")
-                    .font(.callout).foregroundStyle(.white.opacity(0.84))
-            }
-            Spacer(minLength: 0)
-            ZStack {
-                Circle().stroke(.white.opacity(0.14), lineWidth: 12)
-                Circle().trim(from: 0, to: ratio)
-                    .stroke(AngularGradient(colors: [.cyan, .mint, .cyan], center: .center),
-                            style: StrokeStyle(lineWidth: 12, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                VStack(spacing: 0) {
-                    Text(ratio.formatted(.percent.precision(.fractionLength(0))))
-                        .font(.system(.title2, design: .rounded, weight: .bold))
-                    Text("used").font(.caption)
-                }
-            }
-            .frame(width: 106, height: 106)
-            .accessibilityElement(children: .combine)
-        }
-        .padding(.horizontal, 32).padding(.vertical, 23)
-        .foregroundStyle(.white)
-        .background {
-            ZStack(alignment: .trailing) {
-                LinearGradient(colors: [Color(red: 0.07, green: 0.15, blue: 0.26),
-                                        Color(red: 0.03, green: 0.35, blue: 0.37)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                Canvas { context, size in
-                    let center = CGPoint(x: size.width - 85, y: size.height / 2)
-                    for radius in stride(from: 76, to: 316, by: 13) {
-                        let r = CGFloat(radius)
-                        let rect = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
-                        context.stroke(Path(ellipseIn: rect), with: .color(.white.opacity(0.065)))
-                    }
-                }
-            }.clipShape(RoundedRectangle(cornerRadius: 17))
-        }
-    }
-}
-
 struct Overview: View {
     @Environment(ExplorerModel.self) var model
     let scan: Scan
     private var report: Report { scan.report }
     var body: some View {
-        ForEach(report.volumes, id: \.path) { volume in SpaceMeter(volume: volume) }
+        SystemDashboard()
+        HStack {
+            Label("Scanned folders", systemImage: "folder").font(.headline)
+            Spacer()
+            Toggle("Check purgeable files", isOn: Bindable(model).inspectPurgeable)
+                .help("Also read macOS file flags on the next scan. This adds a metadata request per measured file.")
+                .disabled(model.work != nil)
+            if let review = model.review {
+                Button("Cleanup review (\(review.count))", systemImage: "checklist") { model.page = .review }
+            }
+        }
         HStack(spacing: 16) {
             metric("Allocated", bytes(report.total.allocated), "square.stack.3d.up", .teal)
             Divider()
@@ -106,6 +57,19 @@ struct Overview: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.horizontal, 12)
+        if let flags = scan.purgeable {
+            Panel(name: "Purgeable files in this scan", icon: "doc.text.magnifyingglass") {
+                if flags.inspected > 0 {
+                    LabeledContent("Marked by macOS · \(flags.marked.formatted()) files",
+                                   value: "\(bytes(flags.allocated)) allocated")
+                    LabeledContent("Of those, possibly shared", value: bytes(flags.possiblyShared))
+                } else {
+                    Text("No file flags available.")
+                }
+                Text("\(flags.inspected.formatted()) checked · \(flags.unknown.formatted()) unknown. macOS decides what to reclaim. Shared blocks and snapshots can retain space.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
         HStack(alignment: .top, spacing: 16) {
             Panel(name: "What changed", icon: "clock.arrow.circlepath") {
                 if report.changes.isEmpty {

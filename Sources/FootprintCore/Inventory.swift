@@ -18,7 +18,9 @@ public struct Usage: Codable, Equatable, Sendable {
 public struct Volume: Codable, Equatable, Sendable {
     public let path: String
     public let capacity: Int64
+    /// Legacy schema v1 key. Bytes available to a non-root user (f_bavail).
     public let free: Int64
+    public var available: Int64 { free }
 }
 
 public struct Coverage: Codable, Equatable, Sendable {
@@ -47,30 +49,63 @@ func descendant(_ path: String, of root: String) -> Bool {
     root == "/" ? path.hasPrefix("/") : path.hasPrefix(root + "/")
 }
 
+struct DirectoryEntry: Sendable {
+    let usage: Usage
+    let modifiedAt: Date
+    let device: dev_t
+    let inode: ino_t
+}
+
 struct Inventory {
     private(set) var roots: [String] = []
-    private(set) var directories: [String: Usage] = [:]
+    private(set) var directories: [String: DirectoryEntry] = [:]
     private(set) var volumes: [Volume] = []
     private(set) var coverage = Coverage()
+    private(set) var purgeable: PurgeableFiles?
     private(set) var posterSnapshots: [String: Usage] = [:]
     private var adjacency: [String: [String]] = [:]
     private(set) var deviceSets = Set<String>()
-    private var gitFiles = Set<String>()
+    private(set) var gitFiles = Set<String>()
     private var cloudPlaceholders = Set<String>()
     private var links = Set<FileKey>()
     private var devices = Set<dev_t>()
     private var visited = Set<FileKey>()
 
     func children(_ path: String) -> [String] { adjacency[path] ?? [] }
-    func usage(_ path: String) -> Usage { directories[path] ?? .zero }
+    func usage(_ path: String) -> Usage { directories[path]?.usage ?? .zero }
+
+    /// Only reveal a directory we actually opened. Reject stale paths, including
+    /// substituted ancestors. A Finder selection never authorizes a file operation.
+    func canReveal(_ path: String) -> Bool {
+        guard let expected = directories[path], expected.inode != 0,
+              !path.utf8.contains(0), roots.contains(where: { $0 == path || descendant(path, of: $0) })
+        else { return false }
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        var fs = statfs()
+        return fstat(fd, &info) == 0 && info.st_dev == expected.device && info.st_ino == expected.inode
+            && info.st_flags & UInt32(SF_DATALESS) == 0 && fstatfs(fd, &fs) == 0
+            && fs.f_flags & UInt32(MNT_LOCAL) != 0
+    }
 
     private func openFile(_ path: String) -> Int32? {
-        guard !path.utf8.contains(0), !cloudPlaceholders.contains(path), (path as NSString).lastPathComponent != "..",
-              directories[(path as NSString).deletingLastPathComponent] != nil else { return nil }
-        let fd = open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
+        let parent = (path as NSString).deletingLastPathComponent
+        let name = (path as NSString).lastPathComponent
+        guard !path.utf8.contains(0), !cloudPlaceholders.contains(path), name != "..",
+              let expected = directories[parent] else { return nil }
+        let dir = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard dir >= 0 else { return nil }
+        defer { close(dir) }
+        var current = stat()
+        guard fstat(dir, &current) == 0, current.st_dev == expected.device,
+              current.st_ino == expected.inode else { return nil }
+        let fd = openat(dir, name, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         var s = stat()
-        guard fstat(fd, &s) == 0, s.st_mode & S_IFMT == S_IFREG, s.st_flags & UInt32(SF_DATALESS) == 0
+        guard fstat(fd, &s) == 0, s.st_dev == expected.device,
+              s.st_mode & S_IFMT == S_IFREG, s.st_flags & UInt32(SF_DATALESS) == 0
         else { close(fd); return nil }
         return fd
     }
@@ -89,8 +124,10 @@ struct Inventory {
         return data
     }
 
-    static func scan(roots inputs: [String], progress: @Sendable (Int) -> Void = { _ in }) throws -> Self {
+    static func scan(roots inputs: [String], inspectPurgeable: Bool = false,
+                     progress: @Sendable (Int, Int) -> Void = { _, _ in }) throws -> Self {
         var result = Inventory()
+        if inspectPurgeable { result.purgeable = PurgeableFiles() }
         // An explicit nested root can be a separately mounted volume. Check before pruning it.
         for root in Set(inputs.map(canonical)).sorted() {
             try Task.checkCancellation()
@@ -110,8 +147,9 @@ struct Inventory {
     }
 
     private mutating func walk(_ path: String, parentDevice: dev_t?,
-                               progress: @Sendable (Int) -> Void) throws -> Usage? {
+                               progress: @Sendable (Int, Int) -> Void) throws -> Usage? {
         try Task.checkCancellation()
+        guard !path.utf8.contains(0) else { failed(path); return nil }
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard fd >= 0 else { failed(path); return nil }
         guard let stream = fdopendir(fd) else { close(fd); failed(path); return nil }
@@ -130,14 +168,13 @@ struct Inventory {
                     coverage.skippedMounts += 1
                     return nil
                 }
-                if devices.insert(own.st_dev).inserted {
-                    volumes.append(Volume(path: path, capacity: Int64(volume.f_blocks) * Int64(volume.f_bsize),
-                                          free: Int64(volume.f_bavail) * Int64(volume.f_bsize)))
+                if devices.insert(own.st_dev).inserted, let reading = Volume.measured(path: path, fs: volume) {
+                    volumes.append(reading)
                 }
             }
             guard visited.insert(FileKey(own)).inserted else { return nil }
             coverage.folders += 1
-            if coverage.folders % 512 == 0 { progress(coverage.folders) }
+            if coverage.folders % 512 == 0 { progress(coverage.folders, coverage.files) }
             let prefix = path == "/" ? "/" : path + "/"
             let isPoster = prefix.contains("/PRBPosterExtensionDataStore/")
             while true {
@@ -178,7 +215,12 @@ struct Inventory {
                         continue
                     }
                     let size = Usage(logical: meta.st_size, allocated: meta.st_blocks * 512)
+                    if purgeable != nil {
+                        let flags = PurgeableFiles.flags(at: fd, name: name, inode: meta.st_ino)
+                        purgeable?.add(flags: flags, allocated: size.allocated)
+                    }
                     coverage.files += 1
+                    if coverage.files % 4096 == 0 { progress(coverage.folders, coverage.files) }
                     total += size
                     if isPoster && name.lowercased().hasSuffix(".atx") {
                         posterSnapshots[path, default: .zero] += size
@@ -189,13 +231,19 @@ struct Inventory {
             }
         }
         // Parent descriptor is closed before descending. Deep hierarchies cannot exhaust open files.
-        for child in pending.sorted() {
+        try pending.sort {
+            try Task.checkCancellation()
+            return $0 < $1
+        }
+        for child in pending {
             if let usage = try walk(child, parentDevice: own.st_dev, progress: progress) {
                 adjacency[path, default: []].append(child)
                 total += usage
             }
         }
-        directories[path] = total
+        directories[path] = DirectoryEntry(usage: total, modifiedAt: Date(timeIntervalSince1970:
+            Double(own.st_mtimespec.tv_sec) + Double(own.st_mtimespec.tv_nsec) / 1e9),
+            device: own.st_dev, inode: own.st_ino)
         return total
     }
 }
@@ -204,8 +252,9 @@ extension Inventory {
     static func example(root: String, sizes: [String: Usage]) -> Self {
         var inv = Inventory()
         inv.roots = [root]
-        inv.directories = sizes
-        inv.volumes = [Volume(path: root, capacity: 500_000_000_000, free: 143_400_000_000)]
+        let sampleDate = Date().addingTimeInterval(-120 * 86_400)
+        inv.directories = sizes.mapValues { DirectoryEntry(usage: $0, modifiedAt: sampleDate, device: 0, inode: 0) }
+        inv.volumes = [DiskReading.example.volume]
         inv.coverage.folders = sizes.count
         inv.coverage.files = 84_216
         for path in sizes.keys.sorted() where path != root {

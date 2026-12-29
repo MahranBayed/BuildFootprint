@@ -6,7 +6,7 @@ struct FinderLink: View {
     let path: String
     var body: some View {
         Button("Reveal in Finder", systemImage: "magnifyingglass") {
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: true)])
+            model.reveal(path)
         }
         .labelStyle(.iconOnly).buttonStyle(.borderless)
         .help(model.demo ? "Finder is unavailable for sample data" : "Reveal in Finder")
@@ -62,7 +62,6 @@ struct Folders: View {
     var scan: Scan
     var body: some View {
         if let path = model.folderStack.last, let parent = scan.folder(path) {
-            let children = scan.children(of: path)
             HStack {
                 Button("Back", systemImage: "chevron.left") { _ = model.folderStack.popLast() }
                 let above = (path as NSString).deletingLastPathComponent
@@ -80,22 +79,7 @@ struct Folders: View {
                 }
                 Text(parent.caution).foregroundStyle(.secondary)
             }
-            Panel(name: "Inside this folder", icon: "list.bullet") {
-                let direct = parent.usage - children.reduce(.zero) { $0 + $1.usage }
-                HStack {
-                    Text("Files directly inside").foregroundStyle(.secondary)
-                    Spacer()
-                    SizeLabel(usage: direct)
-                }
-                Divider()
-                LazyVStack(spacing: 15) {
-                    ForEach(children) { child in
-                        FolderLine(folder: child, denominator: parent.usage.allocated) {
-                            model.folderStack.append(child.path)
-                        }
-                    }
-                }
-            }
+            ChildFolders(scan: scan, parent: parent)
         } else {
             Panel(name: "Scanned locations", icon: "internaldrive") {
                 ForEach(scan.report.roots, id: \.self) { path in
@@ -116,6 +100,44 @@ struct Folders: View {
                     }
                 }
             }
+        }
+    }
+}
+
+private struct ChildFolders: View {
+    @Environment(ExplorerModel.self) var model
+    let scan: Scan
+    let parent: Folder
+    @State private var contents: (rows: [Folder], direct: Usage)?
+
+    var body: some View {
+        Panel(name: "Inside this folder", icon: "list.bullet") {
+            if let contents {
+                HStack {
+                    Text("Files directly inside").foregroundStyle(.secondary)
+                    Spacer()
+                    SizeLabel(usage: contents.direct)
+                }
+                Divider()
+                LazyVStack(spacing: 15) {
+                    ForEach(contents.rows) { child in
+                        FolderLine(folder: child, denominator: parent.usage.allocated) {
+                            model.folderStack.append(child.path)
+                        }
+                    }
+                }
+            } else {
+                ProgressView("Sorting folders…")
+            }
+        }
+        .task(id: parent.path) {
+            let task = Task.detached(priority: .userInitiated) { [scan, parent] in
+                try scan.loadChildren(of: parent.path)
+            }
+            let result = await withTaskCancellationHandler {
+                try? await task.value
+            } onCancel: { task.cancel() }
+            if !Task.isCancelled { contents = result }
         }
     }
 }

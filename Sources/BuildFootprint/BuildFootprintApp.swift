@@ -20,12 +20,13 @@ struct BuildFootprintApp: App {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case overview = "Overview", folders = "Folders", git = "Git worktrees"
+    case overview = "Overview", review = "Cleanup review", folders = "Folders", git = "Git worktrees"
     case sims = "Simulators", dev = "Developer folders", history = "History"
     var id: Self { self }
     var icon: String {
         switch self {
         case .overview: "chart.pie"
+        case .review: "checklist"
         case .folders: "folder"
         case .git: "arrow.triangle.branch"
         case .sims: "iphone.gen3"
@@ -62,13 +63,26 @@ enum Scope: Equatable {
     var folderStack: [String] = []
     var scannedScope: Scope?
     var historyEnabled = false
+    var inspectPurgeable = false
     var records: [Baseline] = []
-    var count = 0
+    var review: StorageReview?
+    let monitor = SystemMonitor()
+    var progressTitle = ""
+    var notice: String?
+    var release: ReleaseComparison?
+    var releasing = false
+    var canRelease: Bool { scan != nil && !demo && work == nil && !releasing }
+    @ObservationIgnored private(set) var historyLoad: Task<[Baseline], Error>?
+    @ObservationIgnored private var historyToken = 0
     var cancelling = false
-    var work: Task<Scan, Error>?
+    var work: Task<PreparedScan, Error>?
 
     init() {
-        do { scan = try Demo.makeScan() }
+        do {
+            let sample = try Demo.makeScan()
+            scan = sample
+            review = try StorageReview(scan: sample)
+        }
         catch { errorMessage = error.localizedDescription }
     }
 
@@ -83,52 +97,120 @@ enum Scope: Equatable {
     }
 
     func run() {
-        guard work == nil else { return }
+        guard work == nil, !releasing else { return }
+        cancelHistoryLoad()
         let selection = scope
-        let prior = demo ? nil : scan?.baseline
-        count = 0
+        let prior = demo ? nil : scan
+        let save = historyEnabled
+        let inspect = inspectPurgeable
+        progressTitle = "Opening folders…"
+        notice = nil
         cancelling = false
-        let task = Task.detached(priority: .userInitiated) { [weak self] in
-            try FootprintCore.Scanner.scan(roots: selection.roots) { [weak self] n in
-                Task { @MainActor [weak self] in self?.count = n }
+        let (steps, progress) = AsyncStream<ScanStep>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let task = Task.detached(priority: .utility) {
+            defer { progress.finish() }
+            return try PreparedScan.run(roots: selection.roots, prior: prior, save: save, inspectPurgeable: inspect) {
+                progress.yield($0)
             }
         }
         work = task
         Task {
             defer { work = nil; cancelling = false }
+            var next = ContinuousClock.now
+            for await step in steps {
+                if case .scan(.reading) = step {
+                    guard ContinuousClock.now >= next else { continue }
+                    next = .now + .milliseconds(180)
+                }
+                progressTitle = step.title
+            }
             do {
                 let result = try await task.value
-                if cancelling { return }
-                var compared = result.comparing(with: prior)
-                if historyEnabled && !result.report.roots.isEmpty {
-                    do {
-                        let saved = try await Task.detached {
-                            let history = History()
-                            let updated = try history.record(result)
-                            return (updated, try history.load())
-                        }.value
-                        if saved.0.report.previousDate != nil { compared = saved.0 }
-                        records = saved.1
-                    } catch {
-                        errorMessage = "The scan finished, but local history failed. \(error.localizedDescription)"
-                    }
-                }
+                guard !cancelling else { throw CancellationError() }
                 demo = false
+                release = nil
                 folderStack = []
                 scannedScope = selection
-                scan = compared
+                scan = result.scan
+                review = result.review
+                if save { records = result.records }
+                errorMessage = result.historyError
                 page = .overview
+                refreshSystem()
             } catch is CancellationError {
-                // Keep the last complete report visible.
-            } catch { errorMessage = error.localizedDescription }
+                notice = "Scan cancelled. The previous view is unchanged."
+            } catch {
+                errorMessage = "Could not complete the scan. Check folder access and try again. " + error.localizedDescription
+            }
         }
     }
 
+    func cancel() {
+        guard let work else { return }
+        cancelling = true
+        work.cancel()
+    }
+
+    func refreshSystem() {
+        guard !releasing else { return }
+        if demo {
+            demo = false
+            scan = nil
+            review = nil
+            page = .overview
+            folderStack = []
+            notice = nil
+        }
+        let paths = scan?.report.volumes.map(\.path) ?? []
+        monitor.refresh(paths: paths.isEmpty ? ["/System/Volumes/Data"] : paths)
+    }
+
+    // Drop only our references to the index and in-memory comparison. Avoid
+    // touching files, other processes, swap or the system's filesystem caches.
+    func releaseScan() {
+        guard canRelease else { return }
+        releasing = true
+        cancelHistoryLoad()
+        let before = MemoryReading.read()
+        scan = nil
+        review = nil
+        folderStack = []
+        scannedScope = nil
+        records = []
+        notice = nil
+        page = .overview
+        Task {
+            // Give SwiftUI a chance to release views that held the previous scan.
+            try? await Task.sleep(for: .milliseconds(600))
+            release = ReleaseComparison(before: before, after: .read())
+            releasing = false
+            refreshSystem()
+        }
+    }
+
+    private func cancelHistoryLoad() {
+        historyToken += 1
+        historyLoad?.cancel()
+        historyLoad = nil
+    }
+
     func setHistory(_ enabled: Bool) {
+        guard work == nil else { return }
         historyEnabled = enabled
-        if !enabled { records = []; return }
-        do { records = try History().load() }
-        catch { errorMessage = error.localizedDescription }
+        cancelHistoryLoad()
+        let token = historyToken
+        records = []
+        // A sample can opt in for the next scan but must never display saved paths.
+        guard enabled, !demo, scan != nil else { return }
+        let load = Task.detached(priority: .utility) { try History().load() }
+        historyLoad = load
+        Task {
+            let result = await load.result
+            guard historyToken == token else { return }
+            historyLoad = nil
+            do { records = try result.get() }
+            catch { errorMessage = error.localizedDescription }
+        }
     }
 
     func export() {
@@ -139,9 +221,22 @@ enum Scope: Equatable {
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = demo ? "sample-summary.json" : "storage-summary.json"
         if panel.runModal() == .OK, let url = panel.url {
-            do { try report.json(redacted: true).write(to: url, options: .atomic) }
-            catch { errorMessage = error.localizedDescription }
+            Task {
+                do {
+                    try await Task.detached(priority: .utility) {
+                        try report.json(redacted: true).write(to: url, options: .atomic)
+                    }.value
+                } catch { errorMessage = error.localizedDescription }
+            }
         }
+    }
+
+    func reveal(_ path: String) {
+        guard !demo, scan?.canReveal(path) == true else {
+            errorMessage = "This folder changed or is no longer accessible. Rescan before revealing it."
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path, isDirectory: true)])
     }
 
     func explore(_ path: String) {
@@ -158,13 +253,15 @@ struct Explorer: View {
         NavigationSplitView {
             List(selection: $model.page) {
                 Section("Storage") {
-                    ForEach([Page.overview, .folders, .history]) { page in
+                    ForEach([Page.overview, .review, .folders, .history]) { page in
                         Label(page.rawValue, systemImage: page.icon).tag(page)
+                            .disabled(model.scan == nil && page != .overview)
                     }
                 }
                 Section("Development") {
                     ForEach([Page.git, .sims, .dev]) { page in
                         Label(page.rawValue, systemImage: page.icon).tag(page)
+                            .disabled(model.scan == nil && page != .overview)
                     }
                 }
             }
@@ -184,15 +281,17 @@ struct Explorer: View {
                 if model.work != nil {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text(model.cancelling ? "Stopping scan…" : "\(model.count.formatted()) folders visited")
+                        Text(model.cancelling ? "Stopping scan…" : "\(model.scope.title) · \(model.progressTitle)")
                             .monospacedDigit()
                         Spacer()
                         Button("Cancel") {
-                            model.cancelling = true
-                            model.work?.cancel()
+                            model.cancel()
                         }.disabled(model.cancelling)
                     }
                     .padding(12).background(.bar)
+                }
+                if let notice = model.notice {
+                    Text(notice).font(.callout).padding(8)
                 }
                 if let scan = model.scan {
                     ScrollView {
@@ -205,6 +304,8 @@ struct Explorer: View {
                                         .font(.callout.weight(.medium)).foregroundStyle(.secondary)
                                         .help("Fictional examples. Choose a scope and click Scan to inspect your Mac.")
                                 } else {
+                                    Text(model.work == nil ? model.scannedScope?.title ?? "" : "Previous scan")
+                                        .lineLimit(1).truncationMode(.middle)
                                     Text(scan.report.scannedAt.formatted(date: .abbreviated, time: .shortened))
                                         .foregroundStyle(.secondary)
                                 }
@@ -216,6 +317,8 @@ struct Explorer: View {
                             }
                             switch model.page ?? .overview {
                             case .overview: Overview(scan: scan)
+                            case .review:
+                                if let review = model.review { StorageReviewView(review: review) }
                             case .folders: Folders(scan: scan)
                             case .git: Repositories(report: scan.report)
                             case .sims: Devices(report: scan.report)
@@ -228,7 +331,15 @@ struct Explorer: View {
                     }
                     .id("\(model.page?.rawValue ?? "")-\(scan.report.scannedAt.timeIntervalSince1970)-\(model.folderStack.last ?? "")")
                 } else {
-                    ContentUnavailableView("Choose a scan", systemImage: "internaldrive")
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 18) {
+                            Text("System overview").font(.largeTitle.bold())
+                            SystemDashboard()
+                            ContentUnavailableView("No folder scan loaded", systemImage: "folder",
+                                description: Text("Choose a scope in the toolbar and click Scan to see growth, build caches and worktrees."))
+                        }
+                        .padding(26)
+                    }
                 }
             }
             .background(Color(nsColor: .windowBackgroundColor))
@@ -240,10 +351,12 @@ struct Explorer: View {
                     Button("Home & developer tools") { model.scope = .home }
                     Button("All local volumes") { model.scope = .local }
                     Button("Choose folders…") { model.chooseFolder() }
+                    Divider()
+                    Toggle("Check purgeable files (slower)", isOn: $model.inspectPurgeable)
                 } label: {
                     Label(model.scope.title, systemImage: "internaldrive").labelStyle(.titleAndIcon)
                 }
-                .disabled(model.work != nil)
+                .disabled(model.work != nil || model.releasing)
                 .help("Choose what the next scan will measure")
                 Button {
                     model.run()
@@ -253,7 +366,7 @@ struct Explorer: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut("r")
-                .disabled(model.work != nil)
+                .disabled(model.work != nil || model.releasing)
                 Button("Export redacted summary", systemImage: "square.and.arrow.up") { model.export() }
                     .help("Export redacted JSON")
                     .disabled(model.scan == nil)

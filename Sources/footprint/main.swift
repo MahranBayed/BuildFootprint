@@ -11,7 +11,7 @@ Usage
 
 With no folders, scan the home directory and shared developer storage.
 --all-local  Scan the Mac Data volume and visible mounted local volumes.
---history    Keep up to eight local baselines and compare matching roots.
+--history    Save up to eight private path and size baselines, even with --redacted.
 --json       Emit a private, versioned report including paths and names.
 --redacted   Emit aggregate JSON only. No paths, names, IDs or timestamps.
 --limit N    Limit each folder list in the text output (default 12).
@@ -48,7 +48,7 @@ func describe(_ r: Report, limit: Int) {
             line("  \(n >= 0 ? "+" : "")\(bytes(n))  \(item.path)")
         }
     }
-    for v in r.volumes { line("\(v.path)   \(bytes(v.free)) free of \(bytes(v.capacity))") }
+    for v in r.volumes { line("\(v.path)   \(bytes(v.available)) available of \(bytes(v.capacity))") }
     let c = r.coverage
     line("\(c.folders) folders · \(c.files) files · \(c.unreadable) unreadable or changed")
     line("Skipped \(c.skippedLinks) symlinks, \(c.duplicateLinks) extra hard links, \(c.skippedCloud) placeholders, \(c.skippedMounts) mounts")

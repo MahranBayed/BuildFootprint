@@ -13,8 +13,11 @@ final class ViewTests: XCTestCase {
         XCTAssertTrue(model.demo)
         XCTAssertNil(model.work)
         XCTAssertFalse(model.historyEnabled)
+        XCTAssertNil(model.monitor.current)
+        let review = try XCTUnwrap(model.review)
         let panels = [
             ("Overview", AnyView(VStack(spacing: 18) { Overview(scan: scan) })),
+            ("Cleanup review", AnyView(VStack(spacing: 18) { StorageReviewView(review: review) })),
             ("Folders", AnyView(VStack(spacing: 18) { Folders(scan: scan) })),
             ("Worktrees", AnyView(VStack(spacing: 18) { Repositories(report: scan.report) })),
             ("Simulators", AnyView(VStack(spacing: 18) { Devices(report: scan.report) })),
@@ -51,5 +54,6 @@ final class ViewTests: XCTestCase {
         }
         XCTAssertNil(model.work)
         XCTAssertTrue(model.demo)
+        XCTAssertNil(model.monitor.current)
     }
 }

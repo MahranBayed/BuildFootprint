@@ -43,9 +43,10 @@ enum SimulatorInspector {
 
     /// DefaultDevices lists only defaults. A folder missing there can still be a valid
     /// custom device. Only canonical UUIDs from a registry can supply a missing path.
-    private static func registrations(_ set: Plist) -> [String: Registration] {
+    private static func registrations(_ set: Plist) throws -> [String: Registration] {
         var result = [String: Registration]()
-        func register(_ rawID: Any?, runtime: String? = nil, metadata: Plist = [:]) {
+        func register(_ rawID: Any?, runtime: String? = nil, metadata: Plist = [:]) throws {
+            try Task.checkCancellation()
             guard let string = rawID as? String, let id = UUID(uuidString: string)?.uuidString else { return }
             var entry = result[id, default: Registration()]
             entry.runtime = metadata["runtime"] as? String ?? runtime ?? entry.runtime
@@ -56,20 +57,20 @@ enum SimulatorInspector {
         if let defaults = set["DefaultDevices"] as? Plist {
             for (runtime, types) in defaults {
                 if let types = types as? Plist {
-                    for id in types.values { register(id, runtime: runtime) }
+                    for id in types.values { try register(id, runtime: runtime) }
                 }
             }
         }
         if let pairs = set["DevicePairs"] as? Plist {
             for case let pair as Plist in pairs.values {
-                register(pair["companion"])
-                register(pair["gizmo"])
+                try register(pair["companion"])
+                try register(pair["gizmo"])
             }
         }
         if let devices = set["Devices"] as? Plist {
-            for (id, metadata) in devices { register(id, metadata: metadata as? Plist ?? [:]) }
+            for (id, metadata) in devices { try register(id, metadata: metadata as? Plist ?? [:]) }
         } else if let devices = set["Devices"] as? [Plist] {
-            for device in devices { register(device["UDID"] ?? device["udid"], metadata: device) }
+            for device in devices { try register(device["UDID"] ?? device["udid"], metadata: device) }
         }
         return result
     }
@@ -79,27 +80,29 @@ enum SimulatorInspector {
             !(metadata["availabilityError"] as? String ?? "").isEmpty
     }
 
-    static func inspect(_ inventory: Inventory) throws -> [SimulatorDevice] {
-        var deviceSets = inventory.deviceSets
+    static func inspect(_ inventory: Inventory, index supplied: Scanner.Index? = nil) throws -> [SimulatorDevice] {
+        try Task.checkCancellation()
+        let index = try supplied ?? Scanner.Index(inventory)
+        let deviceSets = index.deviceSets
         var directDevices = [String]()
-        var runtimes = [String: Bool]()
-        for path in inventory.directories.keys {
-            try Task.checkCancellation()
-            if path.hasSuffix("/CoreSimulator/Devices") {
-                deviceSets.insert(path)
-            } else if path.hasSuffix(".simruntime"),
-                      let info = plist(path + "/Contents/Info.plist", in: inventory),
-                      let id = info["CFBundleIdentifier"] as? String {
-                runtimes[id] = (runtimes[id] ?? false) || !unavailable(info)
-            }
-        }
         // A selected root can itself be a device folder or a custom device set.
         for path in inventory.roots {
+            try Task.checkCancellation()
             let parent = (path as NSString).deletingLastPathComponent
             if parent.hasSuffix("/CoreSimulator/Devices"), inventory.directories[parent] == nil {
                 directDevices.append(path)
-            } else if inventory.containsFile(path + "/device.plist") && !deviceSets.contains(path) {
+            } else if !deviceSets.contains(path) && inventory.containsFile(path + "/device.plist") {
                 directDevices.append(path)
+            }
+        }
+        if deviceSets.isEmpty && directDevices.isEmpty { return [] }
+
+        var runtimes = [String: Bool]()
+        for path in index.runtimeBundles {
+            try Task.checkCancellation()
+            if let info = plist(path + "/Contents/Info.plist", in: inventory),
+               let id = info["CFBundleIdentifier"] as? String {
+                runtimes[id] = (runtimes[id] ?? false) || !unavailable(info)
             }
         }
 
@@ -117,9 +120,9 @@ enum SimulatorInspector {
         }
 
         var result = [SimulatorDevice]()
-        for set in deviceSets.sorted() {
+        for set in deviceSets {
             try Task.checkCancellation()
-            var entries = registrations(plist(set + "/device_set.plist", in: inventory) ?? [:])
+            var entries = try registrations(plist(set + "/device_set.plist", in: inventory) ?? [:])
             for path in inventory.children(set) {
                 try Task.checkCancellation()
                 let id = (path as NSString).lastPathComponent.uppercased()
@@ -128,6 +131,7 @@ enum SimulatorInspector {
                                          snapshots: snapshots[path, default: .zero], in: inventory))
             }
             for (id, record) in entries {
+                try Task.checkCancellation()
                 result.append(SimulatorDevice(
                     name: record.name ?? "Registry entry", udid: id, runtime: record.runtime,
                     path: set + "/" + id, status: "Listed, no folder observed",
@@ -136,13 +140,16 @@ enum SimulatorInspector {
             }
         }
         for path in directDevices {
+            try Task.checkCancellation()
             result.append(try device(path, registry: nil, runtimes: runtimes,
                                      snapshots: snapshots[path, default: .zero], in: inventory))
         }
-        return result.sorted {
+        try result.sort {
+            try Task.checkCancellation()
             if $0.usage.allocated != $1.usage.allocated { return $0.usage.allocated > $1.usage.allocated }
             return $0.path < $1.path
         }
+        return result
     }
 
     private static func device(
@@ -213,14 +220,19 @@ enum SimulatorInspector {
             let base = data + "/" + kind.relative
             let roots = kind.label == "Shared containers" ? inventory.children(base) : [base]
             for root in roots {
+                try Task.checkCancellation()
                 for path in inventory.children(root) {
                     try Task.checkCancellation()
-                    let metadata = plist(path + "/.com.apple.mobile_container_manager.metadata.plist", in: inventory)
-                    var identifier = metadata?["MCMMetadataIdentifier"] as? String
+                    var identifier: String?
+                    // The inventory already lists children in path order. The bundle
+                    // Info.plist is authoritative, so read container metadata only on fallback.
                     if kind.label == "App bundles",
-                       let app = inventory.children(path).filter({ $0.hasSuffix(".app") }).sorted().first {
-                        let info = plist(app + "/Info.plist", in: inventory)
-                        identifier = info?["CFBundleIdentifier"] as? String ?? identifier
+                       let app = inventory.children(path).first(where: { $0.hasSuffix(".app") }) {
+                        identifier = plist(app + "/Info.plist", in: inventory)?["CFBundleIdentifier"] as? String
+                    }
+                    if identifier == nil {
+                        let metadata = plist(path + "/.com.apple.mobile_container_manager.metadata.plist", in: inventory)
+                        identifier = metadata?["MCMMetadataIdentifier"] as? String
                     }
                     apps.append(SimulatorApp(
                         identifier: identifier ?? "Unknown container",
@@ -229,9 +241,11 @@ enum SimulatorInspector {
                 }
             }
         }
-        return apps.sorted {
+        try apps.sort {
+            try Task.checkCancellation()
             if $0.usage.allocated != $1.usage.allocated { return $0.usage.allocated > $1.usage.allocated }
             return $0.path < $1.path
         }
+        return apps
     }
 }

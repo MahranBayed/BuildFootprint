@@ -38,8 +38,11 @@ enum RepositoryInspector {
         let measured: Bool
     }
 
-    static func inspect(_ inventory: Inventory) throws -> [Repository] {
+    static func inspect(_ inventory: Inventory, index supplied: Scanner.Index? = nil) throws -> [Repository] {
+        try Task.checkCancellation()
+        let index = try supplied ?? Scanner.Index(inventory)
         var stores = Set<String>()
+        var heads = [String: String]()
         var checkouts: [String: [String]] = [:]  // administrative directory -> .git file owners
         var linked: [String: Set<String>] = [:]  // common directory -> worktree registrations
 
@@ -59,20 +62,25 @@ enum RepositoryInspector {
             }
         }
 
-        for path in inventory.directories.keys {
+        // A .git folder with an objects subfolder is one candidate. An objects
+        // folder can also identify a bare store or submodule metadata directory.
+        for base in index.gitCandidates {
             try Task.checkCancellation()
-            // Looking for the objects directory also finds bare repositories and submodule stores.
-            if path.hasSuffix("/objects") {
-                let base = parent(path)
-                if inventory.containsFile(base + "/HEAD") { stores.insert(base) }
-            } else if path.hasSuffix("/.git"), inventory.containsFile(path + "/HEAD") {
-                stores.insert(path)
+            let path = base + "/HEAD"
+            if let head = line(path) {
+                heads[base] = head
+                stores.insert(base)
+            } else if inventory.containsFile(path) {
+                // Keep an empty, invalid or oversized HEAD visible as unavailable.
+                stores.insert(base)
             }
-            let marker = path == "/" ? "/.git" : path + "/.git"
-            guard inventory.containsFile(marker), let pointer = line(marker),
-                  pointer.hasPrefix("gitdir: ") else { continue }
+        }
+        for marker in inventory.gitFiles {
+            try Task.checkCancellation()
+            guard let pointer = line(marker), pointer.hasPrefix("gitdir: ") else { continue }
             let location = String(pointer.dropFirst("gitdir: ".count))
             guard !location.isEmpty else { continue }
+            let path = parent(marker)
             let admin = target(location, in: path)
             checkouts[admin, default: []].append(path)
         }
@@ -95,6 +103,7 @@ enum RepositoryInspector {
             }
         }
         for base in stores {
+            try Task.checkCancellation()
             for admin in inventory.children(base + "/worktrees") {
                 try Task.checkCancellation()
                 // Ignore unrelated directories. A stale registration can still have a HEAD.
@@ -107,7 +116,11 @@ enum RepositoryInspector {
         var members: [String: [Checkout]] = [:]
         var owners: [String: String] = [:]
         var measured = stores
-        for base in groups.sorted() {
+        let orderedGroups = try groups.sorted {
+            try Task.checkCancellation()
+            return $0 < $1
+        }
+        for base in orderedGroups {
             try Task.checkCancellation()
             var trees: [Checkout] = []
             var main = checkouts[base, default: []].sorted()
@@ -116,12 +129,18 @@ enum RepositoryInspector {
             }
             owners[base] = main.first ?? base
             for path in main {
+                try Task.checkCancellation()
                 let covered = inventory.directories[path] != nil
                 let note = !covered ? "Main checkout not scanned" :
                     (stores.contains(base) ? "Main" : "Git metadata unavailable")
                 trees.append(.init(path: path, admin: base, status: note, measured: covered))
+                if covered { measured.insert(path) }
             }
-            for admin in linked[base, default: []].sorted() {
+            let registrations = try linked[base, default: []].sorted {
+                try Task.checkCancellation()
+                return $0 < $1
+            }
+            for admin in registrations {
                 try Task.checkCancellation()
                 let pointer = line(admin + "/gitdir").map { target($0, in: admin) }
                 let registered = pointer.flatMap { $0.hasSuffix("/.git") ? parent($0) : nil }
@@ -144,21 +163,26 @@ enum RepositoryInspector {
                     trees.append(.init(path: registered ?? admin, admin: admin, status: status, measured: false))
                 }
                 for path in actual {
+                    try Task.checkCancellation()
                     let status: String
                     if !stores.contains(base) { status = "Linked · Git metadata unavailable" }
                     else if registered == nil { status = "Linked · Registration unavailable" }
                     else if registered != path { status = "Linked · Moved or copied" }
                     else { status = "Linked" }
                     trees.append(.init(path: path, admin: admin, status: status, measured: true))
+                    measured.insert(path)
                 }
             }
             members[base] = trees
-            measured.formUnion(trees.filter(\.measured).map(\.path))
         }
 
         // Subtract only each boundary's closest nested boundaries. A submodule's Git store
         // lives inside the parent's .git while its checkout lives inside the working directory.
-        var sizes = Dictionary(uniqueKeysWithValues: measured.map { ($0, inventory.usage($0)) })
+        var sizes = Dictionary<String, Usage>(minimumCapacity: measured.count)
+        for path in measured {
+            try Task.checkCancellation()
+            sizes[path] = inventory.usage(path)
+        }
         let roots = Set(inventory.roots)
         for path in measured {
             try Task.checkCancellation()
@@ -173,13 +197,13 @@ enum RepositoryInspector {
         }
 
         var assigned = stores
-        return try groups.sorted().map { base in
+        return try orderedGroups.map { base in
             try Task.checkCancellation()
             let trees = try members[base, default: []].map { tree in
                 try Task.checkCancellation()
                 var status = tree.status
                 if inventory.containsFile(tree.admin + "/locked") { status += " · Locked" }
-                let head = line(tree.admin + "/HEAD")
+                let head = stores.contains(tree.admin) ? heads[tree.admin] : line(tree.admin + "/HEAD")
                 let branch: String?
                 if let head, head.hasPrefix("ref: refs/heads/") {
                     branch = String(head.dropFirst("ref: refs/heads/".count))
@@ -199,7 +223,10 @@ enum RepositoryInspector {
             return Repository(path: owners[base] ?? base, commonDirectory: base,
                               shared: stores.contains(base) ? sizes[base] ?? .zero : .zero,
                               worktrees: trees)
-        }.sorted { ($0.path, $0.commonDirectory) < ($1.path, $1.commonDirectory) }
+        }.sorted {
+            try Task.checkCancellation()
+            return ($0.path, $0.commonDirectory) < ($1.path, $1.commonDirectory)
+        }
     }
 
     // An all-volumes scan indexes the writable Data volume, whereas Git normally

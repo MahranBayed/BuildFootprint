@@ -85,6 +85,7 @@ private struct PublicSummary: Encodable {
 
 public struct Scan: Sendable {
     public private(set) var report: Report
+    public var purgeable: PurgeableFiles? { inventory.purgeable }
     private let inventory: Inventory
     init(report: Report, inventory: Inventory) {
         self.report = report
@@ -93,9 +94,25 @@ public struct Scan: Sendable {
     public func children(of path: String) -> [Folder] {
         inventory.children(path).map { Scanner.folder($0, inventory) }.sorted(by: Folder.larger)
     }
+    public func loadChildren(of path: String) throws -> (rows: [Folder], direct: Usage) {
+        try Task.checkCancellation()
+        var direct = inventory.usage(path)
+        var rows = try inventory.children(path).map { child in
+            try Task.checkCancellation()
+            direct = direct - inventory.usage(child)
+            return Scanner.folder(child, inventory)
+        }
+        try rows.sort {
+            try Task.checkCancellation()
+            return Folder.larger($0, $1)
+        }
+        return (rows, direct)
+    }
     public func folder(_ path: String) -> Folder? {
         inventory.directories[path] == nil ? nil : Scanner.folder(path, inventory)
     }
+    public func modifiedAt(_ path: String) -> Date? { inventory.directories[path]?.modifiedAt }
+    public func canReveal(_ path: String) -> Bool { inventory.canReveal(path) }
     public func comparing(with previous: Baseline?) -> Self {
         var next = self
         next.report.delta = nil
@@ -105,7 +122,7 @@ public struct Scan: Sendable {
         next.report.delta = report.total - previous.total
         next.report.previousDate = previous.date
         next.report.changes = previous.sizes.compactMap { path, old in
-            guard let now = inventory.directories[path], now != old else { return nil }
+            guard let now = inventory.directories[path]?.usage, now != old else { return nil }
             return Change(path: path, delta: now - old)
         }.sorted {
             if $0.delta.allocated == $1.delta.allocated { return $0.path < $1.path }
@@ -117,11 +134,11 @@ public struct Scan: Sendable {
         var sizes = [String: Usage]()
         for folder in report.largest + report.developerFolders { sizes[folder.path] = folder.usage }
         for repo in report.repositories {
-            for tree in repo.worktrees { sizes[tree.path] = inventory.directories[tree.path] }
+            for tree in repo.worktrees { sizes[tree.path] = inventory.directories[tree.path]?.usage }
         }
-        for sim in report.simulators { sizes[sim.path] = inventory.directories[sim.path] }
+        for sim in report.simulators { sizes[sim.path] = inventory.directories[sim.path]?.usage }
         for root in report.roots {
-            for child in inventory.children(root) { sizes[child] = inventory.directories[child] }
+            for child in inventory.children(root) { sizes[child] = inventory.directories[child]?.usage }
         }
         return Baseline(date: report.scannedAt, roots: report.roots, total: report.total, sizes: sizes)
     }
@@ -146,56 +163,113 @@ public enum Scanner {
     }
 
     static func folder(_ path: String, _ inv: Inventory) -> Folder {
-        Folder(path: path, usage: inv.usage(path), kind: kind(path) ?? "Folder")
+        Folder(path: path, usage: inv.usage(path), kind: kind(path, name: component(path)) ?? "Folder")
     }
-    private static func kind(_ path: String) -> String? {
-        let name = path.split(separator: "/").last ?? ""
+    private static func component(_ path: String) -> Substring {
+        guard let slash = path.lastIndex(of: "/") else { return path[...] }
+        return path[path.index(after: slash)...]
+    }
+    private static func kind(_ path: String, name: Substring) -> String? {
         switch name {
         case "DerivedData": return "DerivedData"
         case "Archives" where path.hasSuffix("/Xcode/Archives"): return "Archives"
         case ".build", "build", ".dart_tool", ".gradle", ".next", "target", ".turbo", ".cxx": return "Build output"
         case "node_modules", "Pods", ".pub-cache", ".npm", "Carthage", "SourcePackages", ".venv", ".cargo", ".cocoapods":
             return "Dependencies"
+        case "Test" where path.hasSuffix("/Logs/Test"): return "Test results"
+        case "Images" where path.hasSuffix("/CoreSimulator/Images"),
+             "Volumes" where path.hasSuffix("/CoreSimulator/Volumes"),
+             "Runtimes" where path.hasSuffix("/Profiles/Runtimes"): return "Runtimes"
+        case "Devices" where path.hasSuffix("/CoreSimulator/Devices"): return "Simulator devices"
+        case "CoreSimulator" where path.hasSuffix("/Logs/CoreSimulator"),
+             "Xcode" where path.hasSuffix("/Logs/Xcode"): return "Logs"
+        case "Caches" where path.hasSuffix("/CoreSimulator/Caches"),
+             "com.apple.dt.Xcode" where path.hasSuffix("/Caches/com.apple.dt.Xcode"),
+             "org.swift.swiftpm" where path.hasSuffix("/Caches/org.swift.swiftpm"),
+             "CocoaPods" where path.hasSuffix("/Caches/CocoaPods"),
+             "iOS DeviceSupport" where path.hasSuffix("/Developer/Xcode/iOS DeviceSupport"),
+             "Previews" where path.hasSuffix("/Developer/Xcode/UserData/Previews"): return "Developer caches"
         default: break
         }
         if name.hasSuffix(".xcarchive") { return "Archives" }
-        if name.hasSuffix(".xcresult") || path.hasSuffix("/Logs/Test") { return "Test results" }
-        if name.hasSuffix(".simruntime") || path.hasSuffix("/CoreSimulator/Images")
-            || path.hasSuffix("/CoreSimulator/Volumes") || path.hasSuffix("/Profiles/Runtimes") { return "Runtimes" }
-        if path.hasSuffix("/CoreSimulator/Devices") { return "Simulator devices" }
-        if path.hasSuffix("/Logs/CoreSimulator") || path.hasSuffix("/Logs/Xcode") { return "Logs" }
-        if ["/CoreSimulator/Caches", "/Caches/com.apple.dt.Xcode", "/Caches/org.swift.swiftpm",
-            "/Caches/CocoaPods", "/Developer/Xcode/iOS DeviceSupport", "/Developer/Xcode/UserData/Previews"]
-            .contains(where: { path.hasSuffix($0) }) { return "Developer caches" }
+        if name.hasSuffix(".xcresult") { return "Test results" }
+        if name.hasSuffix(".simruntime") { return "Runtimes" }
         return nil
     }
 
-    public static func scan(roots: [String], progress: @Sendable (Int) -> Void = { _ in }) throws -> Scan {
-        let inv = try Inventory.scan(roots: roots, progress: progress)
-        let repos = try RepositoryInspector.inspect(inv)
-        let sims = try SimulatorInspector.inspect(inv)
-        var largest: [Folder] = [], developer: [Folder] = []
-        let limit = 200
-        var threshold: Int64 = -1
-        for (path, size) in inv.directories {
+    /// Gather candidates while ranking folders so neither inspector needs to revisit
+    /// every directory. Git files and custom device sets were indexed during the walk.
+    struct Index {
+        private(set) var gitCandidates = Set<String>()
+        private(set) var deviceSets: Set<String>
+        private(set) var runtimeBundles = [String]()
+        private(set) var developer = [Folder]()
+        private(set) var largest = [Folder]()
+
+        init(_ inv: Inventory) throws {
             try Task.checkCancellation()
-            let classification = kind(path)
-            let row = Folder(path: path, usage: size, kind: classification ?? "Folder")
-            if classification != nil { developer.append(row) }
-            if size.allocated >= threshold && !inv.roots.contains(path) {
+            deviceSets = inv.deviceSets
+            let roots = Set(inv.roots)
+            let limit = 200
+            var cutoff: Folder?
+            for (path, entry) in inv.directories {
+                try Task.checkCancellation()
+                let name = component(path)
+                let classification = kind(path, name: name)
+                if name == ".git" { gitCandidates.insert(path) }
+                if name == "objects" { gitCandidates.insert((path as NSString).deletingLastPathComponent) }
+                if classification == "Simulator devices" { deviceSets.insert(path) }
+                if classification == "Runtimes", name.hasSuffix(".simruntime") { runtimeBundles.append(path) }
+
+                let row = Folder(path: path, usage: entry.usage, kind: classification ?? "Folder")
+                if classification != nil { developer.append(row) }
+                // Empty directories and one-block files frequently tie. Keep the same
+                // path tiebreaker as the final sort to avoid repeatedly sorting them.
+                if let cutoff, !Folder.larger(row, cutoff) { continue }
+                if roots.contains(path) { continue }
                 largest.append(row)
                 if largest.count >= 2 * limit {
                     largest.sort(by: Folder.larger)
                     largest.removeLast(limit)
-                    threshold = largest.last!.usage.allocated
+                    cutoff = largest.last
                 }
             }
+            largest.sort(by: Folder.larger)
+            if largest.count > limit { largest.removeLast(largest.count - limit) }
+            try developer.sort {
+                try Task.checkCancellation()
+                return Folder.larger($0, $1)
+            }
         }
+    }
+
+    public static func scan(roots: [String], progress: @Sendable (Int) -> Void = { _ in }) throws -> Scan {
+        try scanWithProgress(roots: roots) { event in
+            if case let .reading(folders, _) = event { progress(folders) }
+        }
+    }
+
+    public enum Progress: Sendable {
+        case reading(folders: Int, files: Int)
+        case ranking, repositories, simulators
+    }
+
+    public static func scanWithProgress(roots: [String], inspectPurgeable: Bool = false,
+                                        progress: @Sendable (Progress) -> Void) throws -> Scan {
+        let inv = try Inventory.scan(roots: roots, inspectPurgeable: inspectPurgeable) {
+            progress(.reading(folders: $0, files: $1))
+        }
+        progress(.ranking)
+        let index = try Index(inv)
+        progress(.repositories)
+        let repos = try RepositoryInspector.inspect(inv, index: index)
+        progress(.simulators)
+        let sims = try SimulatorInspector.inspect(inv, index: index)
+        try Task.checkCancellation()
         let total = inv.roots.reduce(Usage.zero) { $0 + inv.usage($1) }
         let report = Report(schemaVersion: 1, scannedAt: Date(), roots: inv.roots, volumes: inv.volumes,
                             total: total, coverage: inv.coverage, repositories: repos, simulators: sims,
-                            developerFolders: developer.sorted(by: Folder.larger),
-                            largest: Array(largest.sorted(by: Folder.larger).prefix(limit)))
+                            developerFolders: index.developer, largest: index.largest)
         return Scan(report: report, inventory: inv)
     }
 }

@@ -7,6 +7,7 @@ struct StorageRow: View {
     let subtitle: String
     let path: String
     let usage: Usage
+    var verified = true
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
@@ -15,7 +16,7 @@ struct StorageRow: View {
                 Text(path).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
             }
             Spacer()
-            if model.scan?.folder(path) != nil {
+            if verified, model.scan?.folder(path) != nil {
                 SizeLabel(usage: usage)
                 Button("Browse folder", systemImage: "folder") { model.explore(path) }
                     .buttonStyle(.borderless).labelStyle(.iconOnly).help("Browse this folder")
@@ -47,7 +48,7 @@ struct Repositories: View {
                             let tree = repo.worktrees[index]
                             Divider()
                             StorageRow(title: tree.branch ?? "No branch name", subtitle: tree.status,
-                                       path: tree.path, usage: tree.usage)
+                                       path: tree.path, usage: tree.usage, verified: tree.ownsCheckoutBytes)
                         }
                     }
                 }
